@@ -1,0 +1,363 @@
+#!/bin/bash
+set -e
+mkdir -p "SoundRumble/app"
+cat > "SoundRumble/app/build.gradle.kts" <<'__EOF__'
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+android {
+    namespace = "com.nikuru.soundrumble"
+    compileSdk = 34
+    defaultConfig {
+        applicationId = "com.nikuru.soundrumble"
+        minSdk = 29
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+}
+dependencies {
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.activity:activity-ktx:1.9.0")
+}
+__EOF__
+mkdir -p "SoundRumble/app/src/main"
+cat > "SoundRumble/app/src/main/AndroidManifest.xml" <<'__EOF__'
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+
+    <application
+        android:label="Sound Rumble"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <service
+            android:name=".CaptureService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+    </application>
+</manifest>
+__EOF__
+mkdir -p "SoundRumble/app/src/main/java/com/nikuru/soundrumble"
+cat > "SoundRumble/app/src/main/java/com/nikuru/soundrumble/CaptureService.kt" <<'__EOF__'
+package com.nikuru.soundrumble
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.IBinder
+import android.os.SystemClock
+import kotlin.math.PI
+import kotlin.math.exp
+import kotlin.math.max
+import kotlin.math.sqrt
+
+class CaptureService : Service() {
+    private var projection: MediaProjection? = null
+    private var record: AudioRecord? = null
+    private var thread: Thread? = null
+    @Volatile private var running = false
+
+    override fun onBind(i: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startAsForeground()
+        val code = intent?.getIntExtra("code", 0) ?: 0
+        val data: Intent? = if (Build.VERSION.SDK_INT >= 33)
+            intent?.getParcelableExtra("data", Intent::class.java)
+        else @Suppress("DEPRECATION") intent?.getParcelableExtra("data")
+        if (data == null || running) return START_NOT_STICKY
+
+        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        projection = mpm.getMediaProjection(code, data).also {
+            it.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() { stopSelf() }
+            }, null)
+        }
+        val cfg = AudioPlaybackCaptureConfiguration.Builder(projection!!)
+            .addMatchingUsage(AudioAttributes.USAGE_GAME)
+            .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+            .build()
+        val fmt = AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(SR)
+            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+            .build()
+        record = AudioRecord.Builder()
+            .setAudioFormat(fmt)
+            .setBufferSizeInBytes(8192)
+            .setAudioPlaybackCaptureConfig(cfg)
+            .build()
+        running = true
+        thread = Thread { loop() }.also { it.start() }
+        return START_NOT_STICKY
+    }
+
+    private fun loop() {
+        val rec = record ?: return
+        val buf = ShortArray(512)
+        var lpLo = 0f; var lpHi = 0f; var slow = 0f; var lastHit = 0L
+        rec.startRecording()
+        while (running) {
+            val n = rec.read(buf, 0, buf.size)
+            if (n <= 0) continue
+            val sens = Settings.get(this, Settings.SENS, 60)
+            val low = Settings.get(this, Settings.LOW, 40).toFloat()
+            val high = max(Settings.get(this, Settings.HIGH, 400).toFloat(), low + 50f)
+            val strength = Settings.get(this, Settings.STRENGTH, 80)
+
+            // Band-pass = lowpass(high) - lowpass(low)
+            val aLo = 1f - exp(-2f * PI.toFloat() * low / SR)
+            val aHi = 1f - exp(-2f * PI.toFloat() * high / SR)
+            var sum = 0f
+            for (i in 0 until n) {
+                val x = buf[i] / 32768f
+                lpLo += aLo * (x - lpLo)
+                lpHi += aHi * (x - lpHi)
+                val b = lpHi - lpLo
+                sum += b * b
+            }
+            val rms = sqrt(sum / n)
+
+            val ratio = 4f - 3f * sens / 100f            // 4x .. 1x above running average
+            val floor = 0.003f + 0.03f * (1f - sens / 100f)
+            val gate = max(floor, slow * ratio)
+            val now = SystemClock.elapsedRealtime()
+            if (rms > gate && now - lastHit > 90) {
+                val level = ((rms / (gate + 1e-4f)) / 3f).coerceIn(0.4f, 1f)
+                Rumble.pulse((40 + 80 * level).toLong(), (level * strength / 100f * 255f).toInt())
+                lastHit = now
+            }
+            slow = slow * 0.97f + rms * 0.03f
+        }
+    }
+
+    private fun startAsForeground() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel("rumble", "Sound Rumble", NotificationManager.IMPORTANCE_LOW)
+        )
+        val n = Notification.Builder(this, "rumble")
+            .setContentTitle("Sound Rumble is running")
+            .setContentText("Converting game sounds to controller rumble")
+            .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
+            .build()
+        startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+    }
+
+    override fun onDestroy() {
+        running = false
+        thread?.join(500)
+        record?.release()
+        projection?.stop()
+        super.onDestroy()
+    }
+
+    companion object { const val SR = 44100 }
+}
+__EOF__
+mkdir -p "SoundRumble/app/src/main/java/com/nikuru/soundrumble"
+cat > "SoundRumble/app/src/main/java/com/nikuru/soundrumble/MainActivity.kt" <<'__EOF__'
+package com.nikuru.soundrumble
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Bundle
+import android.view.Gravity
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
+
+class MainActivity : ComponentActivity() {
+    private lateinit var status: TextView
+
+    private val projectionLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+            if (r.resultCode == RESULT_OK && r.data != null) {
+                val i = Intent(this, CaptureService::class.java)
+                    .putExtra("code", r.resultCode).putExtra("data", r.data)
+                startForegroundService(i)
+                status.text = "Running. Switch to your game."
+            }
+        }
+
+    private val permLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
+            if (res[Manifest.permission.RECORD_AUDIO] == true) {
+                val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                projectionLauncher.launch(mpm.createScreenCaptureIntent())
+            } else status.text = "Audio permission is required."
+        }
+
+    override fun onCreate(s: Bundle?) {
+        super.onCreate(s)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 96, 48, 48)
+        }
+        root.addView(TextView(this).apply { text = "Sound Rumble"; textSize = 28f })
+        status = TextView(this).apply { text = "Stopped"; setPadding(0, 16, 0, 32) }
+        root.addView(status)
+
+        slider(root, "Sensitivity", Settings.SENS, 0, 100, 60, "")
+        slider(root, "Low cut", Settings.LOW, 20, 500, 40, " Hz")
+        slider(root, "High cut", Settings.HIGH, 100, 4000, 400, " Hz")
+        slider(root, "Rumble strength", Settings.STRENGTH, 5, 100, 80, "%")
+
+        root.addView(Button(this).apply {
+            text = "Start"
+            setOnClickListener {
+                val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
+                if (Build.VERSION.SDK_INT >= 33) perms += Manifest.permission.POST_NOTIFICATIONS
+                permLauncher.launch(perms.toTypedArray())
+            }
+        })
+        root.addView(Button(this).apply {
+            text = "Stop"
+            setOnClickListener {
+                stopService(Intent(this@MainActivity, CaptureService::class.java))
+                status.text = "Stopped"
+            }
+        })
+        root.addView(Button(this).apply {
+            text = "Test rumble"
+            setOnClickListener {
+                val n = Rumble.controllers().size
+                status.text = if (n == 0) "No controller found" else "$n controller(s) found"
+                Rumble.pulse(200, 255)
+            }
+        })
+        setContentView(ScrollView(this).apply { addView(root) })
+    }
+
+    private fun slider(
+        parent: LinearLayout, label: String, key: String,
+        min: Int, max: Int, def: Int, unit: String
+    ) {
+        val cur = Settings.get(this, key, def)
+        val t = TextView(this).apply { text = "$label: $cur$unit"; setPadding(0, 24, 0, 0) }
+        val sb = SeekBar(this).apply {
+            this.max = max - min
+            progress = cur - min
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(b: SeekBar?, p: Int, u: Boolean) {
+                    Settings.set(this@MainActivity, key, p + min)
+                    t.text = "$label: ${p + min}$unit"
+                }
+                override fun onStartTrackingTouch(b: SeekBar?) {}
+                override fun onStopTrackingTouch(b: SeekBar?) {}
+            })
+        }
+        parent.addView(t); parent.addView(sb)
+    }
+}
+__EOF__
+mkdir -p "SoundRumble/app/src/main/java/com/nikuru/soundrumble"
+cat > "SoundRumble/app/src/main/java/com/nikuru/soundrumble/Rumble.kt" <<'__EOF__'
+package com.nikuru.soundrumble
+
+import android.os.Build
+import android.os.CombinedVibration
+import android.os.VibrationEffect
+import android.view.InputDevice
+
+/** Finds connected gamepads (Bluetooth or USB) and rumbles them. */
+object Rumble {
+    fun controllers(): List<InputDevice> =
+        InputDevice.getDeviceIds().mapNotNull { InputDevice.getDevice(it) }.filter { d ->
+            !d.isVirtual &&
+                ((d.sources and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+                    (d.sources and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK)
+        }
+
+    fun pulse(ms: Long, amplitude: Int) {
+        val effect = VibrationEffect.createOneShot(ms.coerceAtLeast(10), amplitude.coerceIn(1, 255))
+        for (d in controllers()) {
+            if (Build.VERSION.SDK_INT >= 31) {
+                val vm = d.vibratorManager
+                if (vm.vibratorIds.isNotEmpty()) {
+                    vm.vibrate(CombinedVibration.createParallel(effect))
+                    continue
+                }
+            }
+            @Suppress("DEPRECATION")
+            val v = d.vibrator
+            if (v.hasVibrator()) v.vibrate(effect)
+        }
+    }
+}
+__EOF__
+mkdir -p "SoundRumble/app/src/main/java/com/nikuru/soundrumble"
+cat > "SoundRumble/app/src/main/java/com/nikuru/soundrumble/Settings.kt" <<'__EOF__'
+package com.nikuru.soundrumble
+
+import android.content.Context
+
+/** Live-tunable settings; the service re-reads them every audio frame. */
+object Settings {
+    private fun p(c: Context) = c.getSharedPreferences("cfg", Context.MODE_PRIVATE)
+    fun get(c: Context, k: String, d: Int) = p(c).getInt(k, d)
+    fun set(c: Context, k: String, v: Int) = p(c).edit().putInt(k, v).apply()
+
+    const val SENS = "sens"          // 0..100  (higher = triggers more easily)
+    const val LOW = "low"            // Hz, band low cut
+    const val HIGH = "high"          // Hz, band high cut
+    const val STRENGTH = "strength"  // 0..100  rumble strength
+}
+__EOF__
+mkdir -p "SoundRumble/."
+cat > "SoundRumble/build.gradle.kts" <<'__EOF__'
+plugins {
+    id("com.android.application") version "8.5.2" apply false
+    id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+}
+__EOF__
+mkdir -p "SoundRumble/."
+cat > "SoundRumble/gradle.properties" <<'__EOF__'
+android.useAndroidX=true
+org.gradle.jvmargs=-Xmx2g
+__EOF__
+mkdir -p "SoundRumble/."
+cat > "SoundRumble/settings.gradle.kts" <<'__EOF__'
+pluginManagement {
+    repositories { google(); mavenCentral(); gradlePluginPortal() }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories { google(); mavenCentral() }
+}
+rootProject.name = "SoundRumble"
+include(":app")
+__EOF__
